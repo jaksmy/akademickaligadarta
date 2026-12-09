@@ -167,7 +167,7 @@ export class FirebaseClient {
     }
     async signIn() {
         const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(this.apiKey)}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Referer': 'https://jaksmy.github.io/akademickaligadarta/' },
             body: JSON.stringify({ email: this.email, password: this.password, returnSecureToken: true }),
         });
         const data = await res.json().catch(() => ({}));
