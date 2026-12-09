@@ -1055,7 +1055,7 @@ body[data-theme="stormcloud"]{--bg-color:#0b1020;--card-bg:#141c33;--card-border
 #overlay-root{display:none}
 body.overlay-mode{background:transparent!important;background-image:none!important;animation:none!important}
 body.overlay-mode > *:not(#overlay-root){display:none!important}
-body.overlay-mode #overlay-root{display:flex;position:fixed;inset:0;align-items:flex-end;padding:3vw}
+body.overlay-mode #overlay-root{display:flex;flex-direction:column;gap:14px;justify-content:flex-end;position:fixed;inset:0;align-items:flex-end;padding:3vw}
 body.overlay-mode .lv-card{font-size:max(18px,1.2vw);margin:0}
 .lv-card{width:30em;max-width:100%;font-size:16px;background:linear-gradient(135deg,rgba(10,14,26,.94),rgba(20,28,52,.94));border:1px solid rgba(255,255,255,.14);border-radius:.9em;overflow:hidden;color:#fff;box-shadow:0 .6em 2em rgba(0,0,0,.5);position:relative;margin:0 0 14px 0}
 .lv-head{display:flex;justify-content:space-between;gap:.8em;padding:.45em .9em;font-size:.72em;text-transform:uppercase;letter-spacing:.05em;background:rgba(255,255,255,.07);color:#cbd5e1}
@@ -1068,6 +1068,8 @@ body.overlay-mode .lv-card{font-size:max(18px,1.2vw);margin:0}
 .lv-burst{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:3.2em;font-weight:900;color:#facc15;text-shadow:0 0 .4em #f97316;background:rgba(0,0,0,.55);animation:lvpop 3.5s forwards;pointer-events:none}
 @keyframes lvpop{0%{opacity:0;transform:scale(.4)}12%{opacity:1;transform:scale(1.1)}20%{transform:scale(1)}80%{opacity:1}100%{opacity:0}}
 #live-overlay-box{position:relative}
+.live-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+.live-grid .lv-card{margin:0}
 .lv-event{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.1em;pointer-events:none;opacity:0;text-align:center;color:#fff;font-weight:900;text-shadow:0 .1em .4em rgba(0,0,0,.85);background:radial-gradient(circle,rgba(0,0,0,.55),rgba(0,0,0,.15) 75%);font-size:20px;z-index:5}
 body.overlay-mode .lv-event{position:fixed;font-size:max(40px,5vw);background:radial-gradient(circle,rgba(0,0,0,.45),transparent 70%)}
 .lv-ev-fin{animation:lvev 3.2s both}.lv-ev-win{animation:lvev 5s both}
@@ -1429,6 +1431,7 @@ body.overlay-mode .lv-event{position:fixed;font-size:max(40px,5vw);background:ra
                     <h3 style="margin:16px 0 6px;font-size:.95rem">Mecz na żywo</h3>
                     <select id="live-match"></select>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="btn-primary" id="btn-live-start">▶ Start transmisji</button><button class="btn-danger btn-sm" id="btn-live-stop">■ Zakończ i ukryj overlay</button></div>
+                    <div id="live-active-list" style="margin-top:10px"></div>
                     <div id="live-status" class="msg"></div>
                     <p id="live-wake" style="font-size:.78rem;color:var(--text-muted);margin-top:6px"></p>
                     <p style="margin-top:10px;font-size:.8rem;color:var(--text-muted)">Adres overlayu do OBS (Browser Source, tło przezroczyste):</p>
@@ -5628,12 +5631,63 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             window.addEventListener('resize', hide);
         })();
 
-        // ===== NA ŻYWO: overlay wyników zasilany z n01 =====
+        // ===== NA ŻYWO: overlay wyników zasilany z n01 (multi-live: wiele meczów naraz) =====
         if (location.hash === '#overlay') document.body.classList.add('overlay-mode');
         window.addEventListener('hashchange', () => location.reload());
-        let livePrevLegs = null, livePrevEnded = false, liveMiss = 0, lvEv = { id: null, start: 0 };
-        let liveState = {}, lvBurstKey = '', lvBurstUntil = 0, liveWorker = null, liveBusy = false, liveLastKey = '', liveGoodTmid = null;
+        // Stan per-mecz (klucz: matchId) — żeby eventy, "180!" i polling nie mieszały się między meczami.
+        let liveState = {}, liveWorker = null, liveBusy = false;
+        let livePrevLegsById = {}, livePrevEndedById = {}, liveMissById = {}, liveLastKeyById = {}, liveGoodTmidById = {}, liveLastOkById = {};
+        let lvEvById = {}, lvBurstKeyById = {}, lvBurstUntilById = {};
         const N01_URL = 'https://lbc.n01darts.com/n01/online/n01_user.php?cmd=match_view';
+
+        // --- normalizacja multi-live (wstecznie zgodna ze starym pojedynczym modelem) ---
+        // Aktywne streamy z liveScore/streams, posortowane po startedAt; gdy streams puste —
+        // fallback do legacy liveScore/current. Dedup po matchId.
+        function liveStreamsList() {
+            const st = liveState.streams || {};
+            const list = Object.values(st).filter(s => s && s.active && s.matchId);
+            if (list.length) {
+                const seen = new Set(), out = [];
+                list.sort((a, b) => (Number(a.startedAt) || 0) - (Number(b.startedAt) || 0) || String(a.matchId).localeCompare(String(b.matchId)));
+                for (const s of list) if (!seen.has(s.matchId)) { seen.add(s.matchId); out.push(s); }
+                return out;
+            }
+            const cur = liveState.current;
+            return (cur && cur.active && cur.matchId) ? [cur] : [];
+        }
+        // Dane live wszystkich meczów: mapa liveScore/matches + legacy liveScore/data
+        // (tylko gdy to pojedynczy obiekt z players i nie ma go jeszcze w matches).
+        // Zakończone (status 'ended') też tu są, dopóki są w matches.
+        function liveDataList() {
+            const out = [], seen = new Set();
+            Object.values(liveState.matches || {}).forEach(d => { if (d && d.matchId && !seen.has(d.matchId)) { seen.add(d.matchId); out.push(d); } });
+            const legacy = liveState.data;
+            if (legacy && legacy.players && legacy.matchId && !seen.has(legacy.matchId)) { seen.add(legacy.matchId); out.push(legacy); }
+            const startedAt = mid => { const s = (liveState.streams && liveState.streams[mid]) || liveState.current; return (s && Number(s.startedAt)) || 0; };
+            out.sort((a, b) => startedAt(a.matchId) - startedAt(b.matchId) || String(a.matchId).localeCompare(String(b.matchId)));
+            return out;
+        }
+        function liveStreamData(matchId) {
+            return (liveState.matches && liveState.matches[matchId]) || (liveState.data && liveState.data.matchId === matchId ? liveState.data : null);
+        }
+        // Parametr ?match=<matchId> działa TYLKO w trybie overlay (OBS) — w zwykłym trybie zawsze wszystkie mecze.
+        function liveOverlayMatchId() {
+            if (!document.body.classList.contains('overlay-mode')) return '';
+            try { return new URLSearchParams(location.search).get('match') || ''; } catch (e) { return ''; }
+        }
+        // Lustro legacy: liveScore/current + liveScore/data pokazują najstarszy aktywny stream
+        // (stary link OBS bez parametru dalej działa). Pusta lista = brak transmisji.
+        async function liveWriteLegacyMirror(streams) {
+            if (!streams || !streams.length) {
+                await update(dbRef(db, 'liveScore/current'), { active: false });
+                await set(dbRef(db, 'liveScore/data'), { status: 'idle' });
+                return;
+            }
+            const oldest = streams[0];
+            await set(dbRef(db, 'liveScore/current'), { active: true, matchId: oldest.matchId, p1Uid: oldest.p1Uid, p2Uid: oldest.p2Uid, c1: oldest.c1, c2: oldest.c2, tmids: oldest.tmids || [], startedAt: oldest.startedAt || Date.now() });
+            const d = liveStreamData(oldest.matchId);
+            await set(dbRef(db, 'liveScore/data'), (d && d.players) ? d : { status: 'idle' });
+        }
 
         function liveTdid() { return ((nwEl('live-external-link').href.match(/[?&]id=([^&]+)/) || [])[1]) || 't_30JY_2230'; }
         function liveCandidates(base, c1, c2) { // bez prefiksu próbuje rund rr_0..rr_5 i obu kolejności graczy
@@ -5642,9 +5696,11 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         }
         function liveEventHtml(d) {
             const e = d && d.event; if (!e || !e.id) return '';
-            if (lvEv.id !== e.id) lvEv = { id: e.id, start: Math.abs(Date.now() - e.at) < 20000 ? Date.now() : 0 };
-            if (!lvEv.start) return '';
-            const el = (Date.now() - lvEv.start) / 1000, d0 = e.fin ? 3.2 : 0;
+            const mid = d.matchId;
+            let st = lvEvById[mid] || { id: null, start: 0 };
+            if (st.id !== e.id) st = lvEvById[mid] = { id: e.id, start: Math.abs(Date.now() - e.at) < 20000 ? Date.now() : 0 };
+            if (!st.start) return '';
+            const el = (Date.now() - st.start) / 1000, d0 = e.fin ? 3.2 : 0;
             if (el > d0 + (e.win ? 5 : 0) + 0.3) return '';
             const nm = uid => liveName({ uid, name: ((d.players || []).find(p => p.uid === uid) || {}).name });
             let h = '';
@@ -5680,19 +5736,23 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             const AVS = window.innerWidth < 640 ? 40 : 56;
             const ended = d.status === 'ended', maxLegs = Math.max(...d.players.map(p => p.legs));
             const burst = d.players.some(p => p.last === 180);
-            if (burst && lvBurstKey !== String(d.updatedAt)) { lvBurstKey = String(d.updatedAt); lvBurstUntil = Date.now() + 3500; }
+            const bk = lvBurstKeyById[d.matchId] || '', bu = lvBurstUntilById[d.matchId] || 0;
+            if (burst && bk !== String(d.updatedAt)) { lvBurstKeyById[d.matchId] = String(d.updatedAt); lvBurstUntilById[d.matchId] = Date.now() + 3500; }
             const rows = d.players.map(p => {
                 const u = globalUsersData[p.uid];
                 const av = avatarHtml((u && u.photoUrl) || PRESET_AVATARS[0], u ? frameKeyFor(u) : null, AVS, '', `width:${AVS}px;height:${AVS}px;border-radius:50%;object-fit:cover`);
                 const win = ended && p.legs === maxLegs && d.players.filter(x => x.legs === maxLegs).length === 1;
                 return `<div class="lv-row ${p.thrower && !ended ? 'on' : ''} ${win ? 'win' : ''}"><div>${av}</div><div class="lv-name">${nwEsc(liveName(p))}${p.thrower && !ended ? ' 🎯' : ''}<small>śr. ${Number(p.avg || 0).toFixed(2)}${p.last !== null && p.last !== undefined ? ` · ostatni ${p.last}` : ''}</small></div><div class="lv-legs">${p.legs}</div><div class="lv-left">${ended ? '' : p.left}</div></div>`;
             }).join('');
-            return `<div class="lv-card"><div class="lv-head"><span>${nwEsc(d.title || 'Mecz')}</span><span>do ${d.target} legów</span>${ended ? '<b>KONIEC</b>' : '<b class="lv-live">● NA ŻYWO</b>'}</div>${rows}${Date.now() < lvBurstUntil ? '<div class="lv-burst">180!</div>' : ''}</div>`;
+            return `<div class="lv-card"><div class="lv-head"><span>${nwEsc(d.title || 'Mecz')}</span><span>do ${d.target} legów</span>${ended ? '<b>KONIEC</b>' : '<b class="lv-live">● NA ŻYWO</b>'}</div>${rows}${Date.now() < (lvBurstUntilById[d.matchId] || 0) ? '<div class="lv-burst">180!</div>' : ''}</div>`;
         }
         function renderLive() {
-            const html = liveOverlayHtml(liveState.data) + (liveState.data ? liveEventHtml(liveState.data) : '');
+            const list = liveDataList();
+            const only = liveOverlayMatchId();
+            const shown = only ? list.filter(d => d.matchId === only) : list;
+            const html = shown.map(d => liveOverlayHtml(d) + liveEventHtml(d)).join('');
             const a = nwEl('live-overlay-box'), b = nwEl('overlay-root');
-            if (a) a.innerHTML = html || '<p style="color:var(--text-muted)">Aktualnie nie trwa żadna transmisja. Wynik pojawi się tutaj, gdy rozpocznie się mecz.</p>';
+            if (a) a.innerHTML = html ? `<div class="live-grid">${html}</div>` : '<p style="color:var(--text-muted)">Aktualnie nie trwa żadna transmisja. Wynik pojawi się tutaj, gdy rozpocznie się mecz.</p>';
             if (b) b.innerHTML = html;
         }
         window.addEventListener('resize', () => renderLive());
@@ -5709,8 +5769,9 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             const when = new Date(Number(p.updatedAt)).toLocaleTimeString('pl-PL');
             const err = p.lastError ? ` Błąd: ${p.lastError}` : '';
             const fresh = livePollerFresh();
+            const ids = (Array.isArray(p.matchIds) && p.matchIds.length ? p.matchIds : (p.matchId ? [p.matchId] : []));
             e.className = 'msg ' + (fresh ? 'success' : 'error');
-            e.innerText = `Poller n01: ${fresh ? 'aktywny' : 'NIEŚWIEŻY'} — ostatnia aktualizacja ${when} (${sec} s temu), źródło: ${p.source || 'github-actions'}${p.runId ? `, bieg: ${p.runId}` : ''}${p.matchId ? `, mecz: ${p.matchId}` : ''}.${err} Karta nie musi być otwarta — poller przejmuje transmisję.`;
+            e.innerText = `Poller n01: ${fresh ? 'aktywny' : 'NIEŚWIEŻY'} — ostatnia aktualizacja ${when} (${sec} s temu), źródło: ${p.source || 'github-actions'}${p.runId ? `, bieg: ${p.runId}` : ''}${ids.length ? `, mecz${ids.length > 1 ? 'e' : ''}: ${ids.join(', ')}` : ''}.${err} Karta nie musi być otwarta — poller przejmuje transmisję.`;
         }
 
         // --- parsowanie odpowiedzi n01 ---
@@ -5783,54 +5844,75 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
                 summary: { ended, at: Date.now(), dbg: [k1, k2].map(k => ({ allScore: Number((sd[k] || {}).allScore) || 0, allDarts: Number((sd[k] || {}).allDarts) || 0, rowScore: P[k].score, rowDarts: P[k].darts })), byUid: { [cur.p1Uid]: { legs: P[k1].legs, avg: avgOf(k1), hf: P[k1].hf, others: others(k1), c80: P[k1].c80, c100: P[k1].c100, c140: P[k1].c140, c180: P[k1].c180 }, [cur.p2Uid]: { legs: P[k2].legs, avg: avgOf(k2), hf: P[k2].hf, others: others(k2), c80: P[k2].c80, c100: P[k2].c100, c140: P[k2].c140, c180: P[k2].c180 } } }
             };
         }
+        // Fallback przeglądarkowy (gdy poller nieświeży): w jednym ticku odpytuje
+        // WSZYSTKIE aktywne streamy po kolei. Każdy mecz kończy się niezależnie.
         async function livePoll() {
             liveCheckStale();
             if (livePollerFresh()) return; // serwerowy poller jest świeży: przeglądarka tylko wyświetla, nie dubluje pollingu
-            const cur = liveState.current;
-            if (liveBusy || !isAdminUser() || !cur || !cur.active) return;
-            if (!liveGoodTmid && liveMiss > 0 && liveMiss % 4 !== 0) { liveMiss++; return; }
+            const streams = liveStreamsList();
+            if (liveBusy || !isAdminUser() || !streams.length) return;
             liveBusy = true;
             try {
-                let j = null;
-                for (const tm of (liveGoodTmid ? [liveGoodTmid] : cur.tmids)) {
-                    const r = await fetch(N01_URL, { method: 'POST', body: JSON.stringify({ tmid: tm }) });
-                    const x = await r.json();
-                    if (x && x.legData) { j = x; liveGoodTmid = tm; break; }
-                }
-                if (!j) { liveGoodTmid = null; liveMiss++; liveSetStatus('Brak danych z n01 - sprawdź identyfikator turnieju i kody graczy.', false); return; }
-                liveMiss = 0; liveLastOk = Date.now();
-                const lg = j.legData[j.legData.length - 1] || {};
-                const dbg = ` [mecz ${liveGoodTmid}; n01: leg ${j.legData.length}, wpisane rundy ${((lg.playerData || [])[0] || []).length - 1}/${((lg.playerData || [])[1] || []).length - 1}, ostatnia zmiana ${new Date(j.updateTime).toLocaleTimeString('pl-PL')}]`;
-                const key = `${j.updateTime}_${j.rev_p}_${j.endMatch}`;
-                if (key === liveLastKey) { liveSetStatus('Połączono z n01 - czekam na zmiany wyniku.' + dbg, true); return; }
-                liveLastKey = key;
-                const out = parseN01(j, cur);
-                const lg2 = out.data.players.map(q => q.legs); let ev = null;
-                if (livePrevLegs) {
-                    const i = [0, 1].find(x => lg2[x] > livePrevLegs[x]);
-                    const fin = i !== undefined ? { uid: out.data.players[i].uid, value: out.data.players[i].lastFin } : null;
-                    const winNow = out.ended && !livePrevEnded;
-                    if (fin || winNow) ev = { id: String(Date.now()), at: Date.now(), fin, win: winNow ? (lg2[0] === lg2[1] ? 'draw' : { uid: out.data.players[lg2[0] > lg2[1] ? 0 : 1].uid }) : null };
-                }
-                livePrevLegs = lg2; livePrevEnded = out.ended;
-                out.data.event = ev || (liveState.data && liveState.data.event) || null;
-                await set(dbRef(db, 'liveScore/data'), out.data);
-                liveSetStatus(out.ended ? 'Mecz zakończony - dane do protokołu zapisane.' : 'Wynik przesłany na żywo.' + dbg, true);
-                if (out.ended) {
-                    try { // n01 aktualizuje liczniki lotek chwilę po ostatnim legu - pobieramy dane jeszcze raz, żeby średnia zgadzała się z n01
-                        await new Promise(r => setTimeout(r, 3000));
-                        const x2 = await (await fetch(N01_URL, { method: 'POST', body: JSON.stringify({ tmid: liveGoodTmid }) })).json();
-                        if (x2 && x2.legData) { const o2 = parseN01(x2, cur); if (o2.ended) { out.summary = o2.summary; await update(dbRef(db, 'liveScore/data'), { players: o2.data.players }); } }
-                    } catch (e) { console.warn(e.message); }
-                    await set(dbRef(db, 'liveScore/summaries/' + cur.matchId), out.summary);
-                    await liveApplySummary(cur.matchId, out.summary);
-                    await update(dbRef(db, 'liveScore/current'), { active: false });
-                    liveStopWorker();
+                for (const cur of streams) {
+                    const mid = cur.matchId;
+                    const good = liveGoodTmidById[mid] || null;
+                    const miss = liveMissById[mid] || 0;
+                    if (!good && miss > 0 && miss % 4 !== 0) { liveMissById[mid] = miss + 1; continue; }
+                    let j = null, tmid = null;
+                    try {
+                        for (const tm of (good ? [good] : (cur.tmids || []))) {
+                            const r = await fetch(N01_URL, { method: 'POST', body: JSON.stringify({ tmid: tm }) });
+                            const x = await r.json();
+                            if (x && x.legData) { j = x; tmid = tm; liveGoodTmidById[mid] = tm; break; }
+                        }
+                    } catch (e) { liveSetStatus('Błąd pobierania z n01: ' + e.message, false); continue; }
+                    if (!j) { liveGoodTmidById[mid] = null; liveMissById[mid] = miss + 1; liveSetStatus('Brak danych z n01 - sprawdź identyfikator turnieju i kody graczy.', false); continue; }
+                    liveMissById[mid] = 0; liveLastOkById[mid] = Date.now();
+                    const lg = j.legData[j.legData.length - 1] || {};
+                    const dbg = ` [mecz ${tmid}; n01: leg ${j.legData.length}, wpisane rundy ${((lg.playerData || [])[0] || []).length - 1}/${((lg.playerData || [])[1] || []).length - 1}, ostatnia zmiana ${new Date(j.updateTime).toLocaleTimeString('pl-PL')}]`;
+                    const key = `${j.updateTime}_${j.rev_p}_${j.endMatch}`;
+                    if (key === liveLastKeyById[mid]) { liveSetStatus('Połączono z n01 - czekam na zmiany wyniku.' + dbg, true); continue; }
+                    liveLastKeyById[mid] = key;
+                    const out = parseN01(j, cur);
+                    const lg2 = out.data.players.map(q => q.legs); let ev = null;
+                    const prevLegs = livePrevLegsById[mid];
+                    if (prevLegs) {
+                        const i = [0, 1].find(x => lg2[x] > prevLegs[x]);
+                        const fin = i !== undefined ? { uid: out.data.players[i].uid, value: out.data.players[i].lastFin } : null;
+                        const winNow = out.ended && !livePrevEndedById[mid];
+                        if (fin || winNow) ev = { id: String(Date.now()), at: Date.now(), fin, win: winNow ? (lg2[0] === lg2[1] ? 'draw' : { uid: out.data.players[lg2[0] > lg2[1] ? 0 : 1].uid }) : null };
+                    }
+                    livePrevLegsById[mid] = lg2; livePrevEndedById[mid] = out.ended;
+                    const prevData = liveStreamData(mid);
+                    out.data.event = ev || (prevData && prevData.event) || null;
+                    await set(dbRef(db, 'liveScore/matches/' + mid), out.data);
+                    if (streams[0].matchId === mid) await set(dbRef(db, 'liveScore/data'), out.data); // lustro legacy = najstarszy aktywny
+                    liveSetStatus(out.ended ? 'Mecz zakończony - dane do protokołu zapisane.' : 'Wynik przesłany na żywo.' + dbg, true);
+                    if (out.ended) {
+                        try { // n01 aktualizuje liczniki lotek chwilę po ostatnim legu - pobieramy dane jeszcze raz, żeby średnia zgadzała się z n01
+                            await new Promise(r => setTimeout(r, 3000));
+                            const x2 = await (await fetch(N01_URL, { method: 'POST', body: JSON.stringify({ tmid: liveGoodTmidById[mid] }) })).json();
+                            if (x2 && x2.legData) {
+                                const o2 = parseN01(x2, cur);
+                                if (o2.ended) {
+                                    out.summary = o2.summary;
+                                    await update(dbRef(db, 'liveScore/matches/' + mid), { players: o2.data.players });
+                                    if (streams[0].matchId === mid) await update(dbRef(db, 'liveScore/data'), { players: o2.data.players });
+                                }
+                            }
+                        } catch (e) { console.warn(e.message); }
+                        await set(dbRef(db, 'liveScore/summaries/' + mid), out.summary);
+                        await liveApplySummary(mid, out.summary);
+                        await update(dbRef(db, 'liveScore/streams/' + mid), { active: false });
+                        const remaining = streams.filter(s => s.matchId !== mid);
+                        await liveWriteLegacyMirror(remaining);
+                        if (!remaining.length) liveStopWorker();
+                    }
                 }
             } catch (e) { liveSetStatus('Błąd pobierania z n01: ' + e.message, false); }
             finally { liveBusy = false; }
         }
-        let liveLastOk = 0, liveWakeLock = null;
+        let liveWakeLock = null;
         function liveSetWakeInfo(msg) { const e = nwEl('live-wake'); if (e) e.innerText = msg; }
         async function liveAcquireWake() {
             if (!('wakeLock' in navigator)) { liveSetWakeInfo('⚠️ Ta przeglądarka nie pozwala zablokować wygaszania ekranu - wyłącz wygaszanie w ustawieniach urządzenia.'); return; }
@@ -5842,14 +5924,19 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         function liveReleaseWake() { if (liveWakeLock) { liveWakeLock.release().catch(() => {}); liveWakeLock = null; } liveSetWakeInfo(''); }
         function liveCheckStale() {
             const w = nwEl('live-warn'), f = nwEl('live-frame'); if (!w || !f) return;
-            const cur = liveState.current, sec = Math.round((Date.now() - liveLastOk) / 1000);
-            const stale = isAdminUser() && cur && cur.active && liveWorker && liveLastOk && sec > 20 && !livePollerFresh();
+            let worstSec = 0, stale = false;
+            if (isAdminUser() && liveWorker && !livePollerFresh()) {
+                for (const s of liveStreamsList()) {
+                    const lastOk = liveLastOkById[s.matchId] || 0;
+                    if (lastOk) { const sec = Math.round((Date.now() - lastOk) / 1000); if (sec > 20) { stale = true; worstSec = Math.max(worstSec, sec); } }
+                }
+            }
             w.classList.toggle('hidden', !stale); f.classList.toggle('hidden', !stale);
-            if (stale) w.innerText = `⚠️ Brak odpowiedzi z n01 od ${sec} s - transmisja mogła zostać uśpiona. Zostaw tę kartę otwartą i widoczną.`;
+            if (stale) w.innerText = `⚠️ Brak odpowiedzi z n01 od ${worstSec} s - transmisja mogła zostać uśpiona. Zostaw tę kartę otwartą i widoczną.`;
         }
         function liveStartWorker() {
             if (liveWorker || livePollerFresh()) return; // poller jest świeży: nie startujemy drugiego pollingu w przeglądarce
-            liveLastOk = Date.now();
+            liveStreamsList().forEach(s => { if (!liveLastOkById[s.matchId]) liveLastOkById[s.matchId] = Date.now(); });
             liveWorker = new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),3000)'], { type: 'text/javascript' })));
             liveWorker.onmessage = livePoll; livePoll(); liveAcquireWake();
         }
@@ -5873,8 +5960,36 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             if (keep) sel.value = keep;
             nwEl('live-link').value = location.href.split('#')[0] + '#overlay';
             renderLivePollerStatus();
-            if (isAdminUser() && liveState.current && liveState.current.active) liveStartWorker();
+            renderLiveActiveList();
+            if (isAdminUser() && liveStreamsList().length) liveStartWorker();
             applyLiveSummaries();
+        }
+        // Lista aktywnych transmisji z własnym przyciskiem Stop na mecz.
+        // Działa też dla streamów auto (auto:true) — stop nie usuwa danych meczu z matches.
+        function renderLiveActiveList() {
+            const box = nwEl('live-active-list'); if (!box) return;
+            const streams = liveStreamsList();
+            if (!streams.length) { box.innerHTML = '<p style="font-size:.8rem;color:var(--text-muted);margin:6px 0 0">Brak aktywnych transmisji.</p>'; return; }
+            box.innerHTML = streams.map(s => {
+                const m = globalUpcomingMatchesMap[s.matchId];
+                const name = m ? `${nwEsc(m.p1Name)} vs ${nwEsc(m.p2Name)}` : nwEsc(s.matchId);
+                const auto = s.auto ? ' <span style="font-size:.72rem;color:var(--text-muted)">(auto)</span>' : '';
+                return `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:6px"><span style="font-size:.85rem">● ${name}${auto}</span><button type="button" class="btn-danger btn-sm" data-live-stop="${nwEsc(s.matchId)}">■ Stop</button></div>`;
+            }).join('');
+            box.querySelectorAll('[data-live-stop]').forEach(b => { b.onclick = () => liveStopOne(b.dataset.liveStop); });
+        }
+        // Zatrzymuje TYLKO ten mecz: streams/{id}.active=false, dane w matches zostają
+        // (zakończony mecz dalej widać jako KONIEC), lustro legacy przelicza się na najstarszy pozostały stream.
+        async function liveStopOne(matchId) {
+            if (!isAdminUser()) return;
+            if (!liveStreamsList().some(s => s.matchId === matchId)) { liveSetStatus('Ten mecz nie jest aktywny.', false); return; }
+            try {
+                await update(dbRef(db, 'liveScore/streams/' + matchId), { active: false });
+                const remaining = liveStreamsList().filter(s => s.matchId !== matchId);
+                await liveWriteLegacyMirror(remaining);
+                if (!remaining.length) liveStopWorker();
+                liveSetStatus('Transmisja meczu zatrzymana — wynik pozostaje widoczny.', true);
+            } catch (e) { liveSetStatus(e.message, false); }
         }
         nwEl('btn-live-save-prefix').onclick = async () => {
             if (!isAdminUser()) return;
@@ -5907,18 +6022,27 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             if (!isAdminUser()) return;
             const id = nwEl('live-match').value, m = globalUpcomingMatchesMap[id], prefix = nwEl('live-prefix').value.trim() || liveTdid();
             if (!m) { liveSetStatus('Wybierz mecz.', false); return; }
+            // Start NIE zatrzymuje innych meczów: jeśli ten mecz już jest aktywny, nic nie resetujemy.
+            if (liveStreamsList().some(s => s.matchId === id)) { liveSetStatus('Ten mecz jest już na żywo.', true); return; }
             const c1 = globalUsersData[m.p1Uid].n01Code, c2 = globalUsersData[m.p2Uid].n01Code;
             try {
                 await set(dbRef(db, 'liveScore/config/prefix'), prefix);
-                liveLastKey = ''; liveGoodTmid = null; livePrevLegs = null; livePrevEnded = false; liveMiss = 0;
-                await set(dbRef(db, 'liveScore/current'), { active: true, matchId: id, p1Uid: m.p1Uid, p2Uid: m.p2Uid, c1, c2, tmids: liveCandidates(prefix, c1, c2), startedAt: Date.now() });
-                await set(dbRef(db, 'liveScore/data'), { status: 'idle' });
+                delete liveLastKeyById[id]; delete liveGoodTmidById[id]; delete livePrevLegsById[id]; delete livePrevEndedById[id]; delete liveMissById[id];
+                const wasFirst = liveStreamsList().length === 0;
+                const stream = { active: true, matchId: id, p1Uid: m.p1Uid, p2Uid: m.p2Uid, c1, c2, tmids: liveCandidates(prefix, c1, c2), startedAt: Date.now() };
+                await set(dbRef(db, 'liveScore/streams/' + id), stream);
+                if (wasFirst) { // pierwsza transmisja: lustro legacy (current + data idle)
+                    await set(dbRef(db, 'liveScore/current'), stream);
+                    await set(dbRef(db, 'liveScore/data'), { status: 'idle' });
+                }
                 liveSetStatus('Transmisja uruchomiona - łączę z n01...', true);
             } catch (e) { liveSetStatus(e.message, false); }
         };
         nwEl('btn-live-stop').onclick = async () => {
             if (!isAdminUser()) return;
-            try { liveStopWorker(); await update(dbRef(db, 'liveScore/current'), { active: false }); await set(dbRef(db, 'liveScore/data'), { status: 'idle' }); liveSetStatus('Transmisja zatrzymana, overlay ukryty.', true); } catch (e) { liveSetStatus(e.message, false); }
+            const id = nwEl('live-match').value;
+            if (!id) { liveSetStatus('Wybierz mecz.', false); return; }
+            try { await liveStopOne(id); } catch (e) { liveSetStatus(e.message, false); }
         };
         window.aerFillFromN01 = async (matchId) => {
             const m = globalUpcomingMatchesMap[matchId], msg = nwEl('aer-msg');
@@ -5936,7 +6060,7 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             liveState = snap.val() || {};
             renderLive(); renderAdminLive(); applyLiveSummaries();
             renderLivePollerStatus();
-            if (isAdminUser() && liveState.current && liveState.current.active) liveStartWorker(); else liveStopWorker();
+            if (isAdminUser() && liveStreamsList().length) liveStartWorker(); else liveStopWorker();
         });
 
         // ===== UDOSTĘPNIANIE: grafiki na Instagram / TikTok (rysowane na canvasie) =====
