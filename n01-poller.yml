@@ -1,0 +1,52 @@
+# Serwerowy poller n01 — live i protokoły bez otwartej przeglądarki admina.
+# Biegnie co 5 minut (minimum crona GitHub Actions). Jeśli transmisja jest
+# aktywna (liveScore/current.active), odpytuje n01 w pętli przez maks.
+# ~50 minut, żeby pokryć lukę między biegami; w przeciwnym razie robi
+# jeden sweep po meczach bez protokołu i kończy.
+# Sekrety (repo > Settings > Secrets and variables > Actions):
+#   FIREBASE_WEB_API_KEY, FIREBASE_BOT_EMAIL, FIREBASE_BOT_PASSWORD
+# Szczegóły: docs/n01-poller-setup.md
+name: n01 poller
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      match_id:
+        description: 'Opcjonalnie: ID meczu z upcomingMatches do sprawdzenia (pojedynczy mecz, np. do testu)'
+        required: false
+        type: string
+
+jobs:
+  poller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: n01-poller
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Poller n01 (live 50 min albo sweep)
+        env:
+          FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
+          FIREBASE_BOT_EMAIL: ${{ secrets.FIREBASE_BOT_EMAIL }}
+          FIREBASE_BOT_PASSWORD: ${{ secrets.FIREBASE_BOT_PASSWORD }}
+        run: |
+          if [ -n "${{ inputs.match_id }}" ]; then
+            node scripts/n01-poller.mjs --mode sweep --match-id "${{ inputs.match_id }}"
+          else
+            node scripts/n01-poller.mjs --mode auto --max-minutes 50
+          fi
+      - name: Sweep po zakończeniu live
+        if: always()
+        env:
+          FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
+          FIREBASE_BOT_EMAIL: ${{ secrets.FIREBASE_BOT_EMAIL }}
+          FIREBASE_BOT_PASSWORD: ${{ secrets.FIREBASE_BOT_PASSWORD }}
+        run: node scripts/n01-poller.mjs --mode sweep
