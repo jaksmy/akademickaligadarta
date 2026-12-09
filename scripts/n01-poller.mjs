@@ -200,6 +200,43 @@ export function liveDataListFrom(dataNode, matchesNode) {
     return out;
 }
 
+// --- Sprzątanie zakończonych overlayów ---
+// Zakończony mecz (status 'ended') usuwa się z liveScore/matches po
+// PRUNE_ENDED_AFTER_MS, żeby nie zalegał na liście Na żywo ani w overlayu.
+// Protokół (summaries + reportData) zostaje — usuwany jest tylko overlay.
+// Bez updatedAt nie usuwamy (nie wiemy, jak stary jest wpis).
+export const PRUNE_ENDED_AFTER_MS = 30 * 60 * 1000; // 30 min
+export function pruneEndedLiveMatches(matchesNode, nowMs = Date.now(), maxAgeMs = PRUNE_ENDED_AFTER_MS) {
+    const out = [];
+    Object.entries(matchesNode || {}).forEach(([id, d]) => {
+        if (d && d.status === 'ended' && Number.isFinite(Number(d.updatedAt)) && nowMs - Number(d.updatedAt) > maxAgeMs) out.push(id);
+    });
+    return out;
+}
+
+async function pruneEndedLive(fb, opts) {
+    try {
+        const liveNode = (await fb.get('liveScore')) || {};
+        const stale = pruneEndedLiveMatches(liveNode.matches || {}, Date.now());
+        if (!stale.length) return 0;
+        for (const id of stale) {
+            if (!opts.dryRun) {
+                await fb.req(`liveScore/matches/${id}`, 'DELETE');
+                await fb.req(`liveScore/streams/${id}`, 'DELETE');
+            }
+            log(`[sweep] usunięto stary zakończony overlay: ${id}.`);
+        }
+        // Lustro legacy: jeśli usunięty mecz był lustrem i nie ma już aktywnych streamów, wyczyść je.
+        const legacy = liveNode.data;
+        const anyActive = activeStreamsFrom(liveNode).length > 0;
+        if (!opts.dryRun && legacy && legacy.matchId && stale.includes(legacy.matchId) && !anyActive) {
+            await fb.put('liveScore/data', { status: 'idle' });
+            await fb.patch('liveScore/current', { active: false });
+        }
+        return stale.length;
+    } catch (e) { log(`[sweep] ostrzeżenie: sprzątanie zakończonych overlayów nie udało się: ${e.message}`); return 0; }
+}
+
 // --- Auto-start live: czy sweep ma SAM utworzyć stream dla tego meczu? ---
 // out = wynik parseN01 (z data.players), matchId = klucz meczu w upcomingMatches,
 // match = wpis z upcomingMatches, activeIds = matchId streamów już aktywnych,
@@ -499,11 +536,13 @@ async function runSweep(fb, users, prefix, opts) {
         if (res.applied) applied++;
         await writePollerStatus(fb, { runId: opts.runId, matchId: id, lastError: null });
     }
+    // Sprzątanie: zakończone overlaye starsze niż 30 min znikają z listy Na żywo i overlayu.
+    const pruned = await pruneEndedLive(fb, opts);
     // Heartbeat na koniec sweepa — panel admina widzi, że poller żyje,
     // nawet gdy żaden protokół nie został dopisany.
     await writePollerStatus(fb, { runId: opts.runId, matchId: null, matchIds: [], lastError: null });
-    log(`[sweep] gotowe: sprawdzono ${checked}, dopisano protokołów ${applied}, w trakcie ${inProgress}, pominięto ${skipped}, auto-start live ${autoStarted}.`);
-    return { checked, applied, inProgress, skipped, autoStarted };
+    log(`[sweep] gotowe: sprawdzono ${checked}, dopisano protokołów ${applied}, w trakcie ${inProgress}, pominięto ${skipped}, auto-start live ${autoStarted}, usunięto starych overlayów ${pruned}.`);
+    return { checked, applied, inProgress, skipped, autoStarted, pruned };
 }
 
 function parseArgs(argv) {
