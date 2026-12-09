@@ -1127,7 +1127,8 @@ body.overlay-mode .lv-event{position:fixed;font-size:max(40px,5vw);background:ra
             <div id="login-msg" class="msg"></div>
             <p style="margin-top: 20px; font-size: 0.9rem; text-align: center; color: var(--text-muted);">
                 Nie masz konta? <a href="#" id="btn-go-register" style="color: var(--accent-blue); font-weight: 600; text-decoration: none;">Zarejestruj się</a><br>
-                <a href="#" id="btn-go-reset" style="color: var(--text-muted); font-size: 0.85rem; display: inline-block; margin-top: 8px;">Zapomniałeś hasła?</a>
+                <a href="#" id="btn-go-reset" style="color: var(--text-muted); font-size: 0.85rem; display: inline-block; margin-top: 8px;">Zapomniałeś hasła?</a><br>
+                <a href="#" id="btn-resend-verification" style="color: var(--text-muted); font-size: 0.85rem; display: inline-block; margin-top: 4px;">Wyślij link weryfikacyjny ponownie</a>
             </p>
         </div>
     </div>
@@ -1432,7 +1433,8 @@ body.overlay-mode .lv-event{position:fixed;font-size:max(40px,5vw);background:ra
                     <p id="live-wake" style="font-size:.78rem;color:var(--text-muted);margin-top:6px"></p>
                     <p style="margin-top:10px;font-size:.8rem;color:var(--text-muted)">Adres overlayu do OBS (Browser Source, tło przezroczyste):</p>
                     <input type="text" id="live-link" readonly onclick="this.select()">
-                    <p style="font-size:.75rem;color:var(--text-muted);margin-top:6px">Ta karta musi być otwarta w przeglądarce admina przez cały mecz - to ona pobiera wynik z n01.</p>
+                    <div id="live-poller-status" class="msg" style="margin-top:8px">Poller n01: brak danych — sprawdź, czy GitHub Actions jest włączony (patrz docs/n01-poller-setup.md).</div>
+                    <p style="font-size:.75rem;color:var(--text-muted);margin-top:6px">Transmisję prowadzi teraz serwerowy poller (GitHub Actions) — ta karta <b>nie musi</b> być otwarta w trakcie meczu. Przeglądarka admina to tylko zapas: wznawia pobieranie z n01 dopiero, gdy poller nie zgłasza się od ponad 90 s.</p>
                 </div>
 
                 <div class="card">
@@ -2717,6 +2719,19 @@ Akademicka Liga Darta © 2026`;
 };
             
      
+        document.getElementById('btn-resend-verification').onclick = async (e) => {
+            e.preventDefault();
+            const email = document.getElementById('login-email').value.trim(), pass = document.getElementById('login-pass').value;
+            const msg = document.getElementById('login-msg');
+            if (!email || !pass) { msg.className = "msg error"; msg.innerText = "Wpisz e-mail i hasło, żeby wysłać nowy link."; return; }
+            try {
+                const userCred = await signInWithEmailAndPassword(auth, email, pass);
+                if (userCred.user.emailVerified) { msg.className = "msg success"; msg.innerText = "To konto jest już zweryfikowane — możesz się zalogować."; }
+                else { await sendEmailVerification(userCred.user); msg.className = "msg success"; msg.innerText = "Wysłano nowy link weryfikacyjny. Kliknij go od razu — stary link już nie zadziała."; }
+                await signOut(auth);
+            } catch (err) { msg.className = "msg error"; msg.innerText = "Błędny email lub hasło."; }
+        };
+
         document.getElementById('btn-register').onclick = async () => {
             const email = document.getElementById('reg-email').value.trim();
             const pass1 = document.getElementById('reg-pass').value;
@@ -5683,6 +5698,21 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         window.addEventListener('resize', () => renderLive());
         function liveSetStatus(msg, ok) { const e = nwEl('live-status'); if (e) { e.className = 'msg ' + (ok ? 'success' : 'error'); e.innerText = msg; } }
 
+        // --- status serwerowego pollera n01 (GitHub Actions, liveScore/poller) ---
+        const POLLER_FRESH_MS = 90000; // poller zgłasza się co ~5 s w trakcie live; świeży = poniżej 90 s
+        function livePollerFresh() { const p = liveState.poller; return !!(p && p.updatedAt && (Date.now() - (Number(p.updatedAt) || 0)) < POLLER_FRESH_MS); }
+        function renderLivePollerStatus() {
+            const e = nwEl('live-poller-status'); if (!e) return;
+            const p = liveState.poller;
+            if (!p || !p.updatedAt) { e.className = 'msg'; e.innerText = 'Poller n01: brak danych — transmisja działa tylko, gdy ta karta jest otwarta, albo gdy włączysz poller (docs/n01-poller-setup.md).'; return; }
+            const sec = Math.max(0, Math.round((Date.now() - Number(p.updatedAt)) / 1000));
+            const when = new Date(Number(p.updatedAt)).toLocaleTimeString('pl-PL');
+            const err = p.lastError ? ` Błąd: ${p.lastError}` : '';
+            const fresh = livePollerFresh();
+            e.className = 'msg ' + (fresh ? 'success' : 'error');
+            e.innerText = `Poller n01: ${fresh ? 'aktywny' : 'NIEŚWIEŻY'} — ostatnia aktualizacja ${when} (${sec} s temu), źródło: ${p.source || 'github-actions'}${p.runId ? `, bieg: ${p.runId}` : ''}${p.matchId ? `, mecz: ${p.matchId}` : ''}.${err} Karta nie musi być otwarta — poller przejmuje transmisję.`;
+        }
+
         // --- parsowanie odpowiedzi n01 ---
         function parseN01(j, cur) {
             const sd = j.statsData || [], legs = j.legData || [];
@@ -5755,6 +5785,7 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         }
         async function livePoll() {
             liveCheckStale();
+            if (livePollerFresh()) return; // serwerowy poller jest świeży: przeglądarka tylko wyświetla, nie dubluje pollingu
             const cur = liveState.current;
             if (liveBusy || !isAdminUser() || !cur || !cur.active) return;
             if (!liveGoodTmid && liveMiss > 0 && liveMiss % 4 !== 0) { liveMiss++; return; }
@@ -5812,18 +5843,19 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         function liveCheckStale() {
             const w = nwEl('live-warn'), f = nwEl('live-frame'); if (!w || !f) return;
             const cur = liveState.current, sec = Math.round((Date.now() - liveLastOk) / 1000);
-            const stale = isAdminUser() && cur && cur.active && liveWorker && liveLastOk && sec > 20;
+            const stale = isAdminUser() && cur && cur.active && liveWorker && liveLastOk && sec > 20 && !livePollerFresh();
             w.classList.toggle('hidden', !stale); f.classList.toggle('hidden', !stale);
             if (stale) w.innerText = `⚠️ Brak odpowiedzi z n01 od ${sec} s - transmisja mogła zostać uśpiona. Zostaw tę kartę otwartą i widoczną.`;
         }
         function liveStartWorker() {
-            if (liveWorker) return;
+            if (liveWorker || livePollerFresh()) return; // poller jest świeży: nie startujemy drugiego pollingu w przeglądarce
             liveLastOk = Date.now();
             liveWorker = new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),3000)'], { type: 'text/javascript' })));
             liveWorker.onmessage = livePoll; livePoll(); liveAcquireWake();
         }
         function liveStopWorker() { if (liveWorker) { liveWorker.terminate(); liveWorker = null; } liveReleaseWake(); liveCheckStale(); }
         setInterval(liveCheckStale, 5000);
+        setInterval(() => { try { renderLivePollerStatus(); } catch (e) {} }, 15000); // odświeżanie licznika „x s temu” bez czekania na zmianę w bazie
         document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && liveWorker) { liveAcquireWake(); livePoll(); } liveCheckStale(); });
 
         // --- panel admina ---
@@ -5840,6 +5872,7 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             }).join('') || '<option value="">Brak nadchodzących meczów</option>';
             if (keep) sel.value = keep;
             nwEl('live-link').value = location.href.split('#')[0] + '#overlay';
+            renderLivePollerStatus();
             if (isAdminUser() && liveState.current && liveState.current.active) liveStartWorker();
             applyLiveSummaries();
         }
@@ -5902,6 +5935,7 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
         onValue(dbRef(db, 'liveScore'), snap => {
             liveState = snap.val() || {};
             renderLive(); renderAdminLive(); applyLiveSummaries();
+            renderLivePollerStatus();
             if (isAdminUser() && liveState.current && liveState.current.active) liveStartWorker(); else liveStopWorker();
         });
 
