@@ -1070,6 +1070,9 @@ body.overlay-mode .lv-card{font-size:max(18px,1.2vw);margin:0}
 #live-overlay-box{position:relative}
 .live-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
 .live-grid .lv-card{margin:0}
+.lv-wrap{position:relative}
+.lv-remove{position:absolute;top:8px;right:8px;z-index:6;background:rgba(0,0,0,.65);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:8px;padding:4px 9px;font-size:.75rem;font-weight:700;cursor:pointer}
+.lv-remove:hover{background:#b91c1c}
 .lv-event{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.1em;pointer-events:none;opacity:0;text-align:center;color:#fff;font-weight:900;text-shadow:0 .1em .4em rgba(0,0,0,.85);background:radial-gradient(circle,rgba(0,0,0,.55),rgba(0,0,0,.15) 75%);font-size:20px;z-index:5}
 body.overlay-mode .lv-event{position:fixed;font-size:max(40px,5vw);background:radial-gradient(circle,rgba(0,0,0,.45),transparent 70%)}
 .lv-ev-fin{animation:lvev 3.2s both}.lv-ev-win{animation:lvev 5s both}
@@ -5746,14 +5749,43 @@ document.getElementById('btn-admin-restore-season').onclick = async () => {
             }).join('');
             return `<div class="lv-card"><div class="lv-head"><span>${nwEsc(d.title || 'Mecz')}</span><span>do ${d.target} legów</span>${ended ? '<b>KONIEC</b>' : '<b class="lv-live">● NA ŻYWO</b>'}</div>${rows}${Date.now() < (lvBurstUntilById[d.matchId] || 0) ? '<div class="lv-burst">180!</div>' : ''}</div>`;
         }
+        // Zakładka Na żywo: zakończone mecze zostają na liście z przyciskiem ✕ Usuń (tylko admin).
+        // Overlay OBS: zakończony mecz znika od razu po ceremonii wygranej (15 s po końcu),
+        // żeby nie zasłaniał kolejnych meczów. Protokół i tak jest już w summaries + upcomingMatches.
+        const OVERLAY_ENDED_GRACE_MS = 15000;
         function renderLive() {
             const list = liveDataList();
             const only = liveOverlayMatchId();
             const shown = only ? list.filter(d => d.matchId === only) : list;
-            const html = shown.map(d => liveOverlayHtml(d) + liveEventHtml(d)).join('');
+            const overlayShown = shown.filter(d => d.status !== 'ended' || (Date.now() - (Number(d.updatedAt) || 0)) < OVERLAY_ENDED_GRACE_MS);
+            const admin = isAdminUser();
+            const liveHtml = shown.map(d => {
+                const card = liveOverlayHtml(d) + liveEventHtml(d);
+                const rm = (admin && d.status === 'ended') ? `<button type="button" class="lv-remove" data-live-remove="${nwEsc(d.matchId)}" title="Usuń zakończony mecz z listy na żywo">✕ Usuń</button>` : '';
+                return `<div class="lv-wrap">${rm}${card}</div>`;
+            }).join('');
+            const overlayHtml = overlayShown.map(d => liveOverlayHtml(d) + liveEventHtml(d)).join('');
             const a = nwEl('live-overlay-box'), b = nwEl('overlay-root');
-            if (a) a.innerHTML = html ? `<div class="live-grid">${html}</div>` : '<p style="color:var(--text-muted)">Aktualnie nie trwa żadna transmisja. Wynik pojawi się tutaj, gdy rozpocznie się mecz.</p>';
-            if (b) b.innerHTML = html;
+            if (a) {
+                a.innerHTML = liveHtml ? `<div class="live-grid">${liveHtml}</div>` : '<p style="color:var(--text-muted)">Aktualnie nie trwa żadna transmisja. Wynik pojawi się tutaj, gdy rozpocznie się mecz.</p>';
+                a.querySelectorAll('[data-live-remove]').forEach(btn => { btn.onclick = () => liveRemoveOne(btn.dataset.liveRemove); });
+            }
+            if (b) b.innerHTML = overlayHtml;
+        }
+        // Usuwa ZAKOŃCZONY mecz z listy na żywo (tylko admin): matches/{id} + streams/{id}.
+        // Protokół (summaries + reportData w upcomingMatches) i historia meczu zostają.
+        async function liveRemoveOne(matchId) {
+            if (!isAdminUser()) return;
+            const d = liveStreamData(matchId);
+            if (!d || d.status !== 'ended') { liveSetStatus('Usunąć można tylko zakończony mecz.', false); return; }
+            if (!confirm('Usunąć zakończony mecz z listy na żywo? Protokół i historia meczu zostaną.')) return;
+            try {
+                await remove(dbRef(db, 'liveScore/matches/' + matchId));
+                await remove(dbRef(db, 'liveScore/streams/' + matchId));
+                // Lustro legacy: jeśli usunięty mecz był lustrem, przelicz na pozostałe aktywne.
+                if (liveState.data && liveState.data.matchId === matchId) await liveWriteLegacyMirror(liveStreamsList().filter(s => s.matchId !== matchId));
+                liveSetStatus('Zakończony mecz usunięty z listy na żywo.', true);
+            } catch (e) { liveSetStatus(e.message, false); }
         }
         window.addEventListener('resize', () => renderLive());
         function liveSetStatus(msg, ok) { const e = nwEl('live-status'); if (e) { e.className = 'msg ' + (ok ? 'success' : 'error'); e.innerText = msg; } }
