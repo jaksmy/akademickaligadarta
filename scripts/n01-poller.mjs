@@ -1,8 +1,20 @@
 // scripts/n01-poller.mjs
 // Serwerowy poller n01 dla Akademickiej Ligi Darta.
 // Zastępuje przeglądarkę admina: pobiera wynik z n01 (lbc match_view),
-// zapisuje liveScore/data do Firebase i po zakończeniu meczu wpisuje
-// protokół (reportData) do upcomingMatches — do zatwierdzenia przez admina.
+// zapisuje liveScore/matches/{matchId} do Firebase (i lustro legacy
+// liveScore/data = najstarszy aktywny mecz) i po zakończeniu meczu
+// wpisuje protokół (reportData) do upcomingMatches — do zatwierdzenia
+// przez admina.
+//
+// MULTI-LIVE: poller obsługuje wiele transmisji jednocześnie.
+// Aktywne transmisje to liveScore/streams/{matchId} (rejestr); każda
+// ma własny stan pollingu (goodTmid, prevLegs, ...), kończy się
+// niezależnie, a legacy liveScore/current + liveScore/data pokazują
+// najstarszy aktywny mecz, żeby stary link OBS dalej działał.
+// AUTO-START: w trybie auto/sweep poller sam tworzy stream, gdy sweep
+// znajdzie mecz rozpoczęty w n01 (rzuty już lecą, mecz nieukończony,
+// bez reportData, nie-testowy, maks. 4 auto-transmisje naraz).
+// Live NIE wymaga już klikania „Start” przez admina.
 //
 // Uruchamiany przez GitHub Actions (.github/workflows/n01-poller.yml).
 // Bez nowych zależności: Node 20, wbudowany fetch.
@@ -20,8 +32,9 @@
 // każdy mecz przez lbc.
 //
 // Tryby:
-//   --mode auto   (domyślny) live, jeśli liveScore/current.active,
-//                 potem jeden sweep; w przeciwnym razie sam sweep.
+//   --mode auto   (domyślny) discover (sweep z auto-startem live),
+//                 potem live dla wszystkich aktywnych streamów,
+//                 na końcu sweep (mecze zakończone w trakcie live).
 //   --mode live   tylko pętla live (maks. --max-minutes, domyślnie 50).
 //   --mode sweep  jedno przejście po meczach bez protokołu.
 //   --match-id ID ogranicza sweep do jednego meczu (test z workflow_dispatch).
@@ -158,6 +171,59 @@ export function isSweepableMatch(m, users = {}) {
     return Boolean(c1 && c2);
 }
 
+export const MAX_AUTO_STREAMS = 4;
+
+// --- Multi-live: normalizacja stanu liveScore (jak liveStreamsList/liveDataList w index.html) ---
+// Aktywne streamy z liveScore/streams, posortowane po startedAt; gdy streams
+// puste — fallback do legacy liveScore/current. Dedup po matchId.
+export function activeStreamsFrom(state = {}) {
+    const streams = state.streams || {};
+    const list = Object.values(streams).filter((s) => s && s.active && s.matchId);
+    if (list.length) {
+        const seen = new Set(), out = [];
+        list.sort((a, b) => (Number(a.startedAt) || 0) - (Number(b.startedAt) || 0) || String(a.matchId).localeCompare(String(b.matchId)));
+        for (const s of list) if (!seen.has(s.matchId)) { seen.add(s.matchId); out.push(s); }
+        return out;
+    }
+    const cur = state.current;
+    return (cur && cur.active && cur.matchId) ? [cur] : [];
+}
+
+// Dane live wszystkich meczów: mapa liveScore/matches + legacy liveScore/data
+// (tylko gdy to pojedynczy obiekt z players i nie ma go jeszcze w matches).
+// Zakończone (status 'ended') też tu są, dopóki są w matches.
+export function liveDataListFrom(dataNode, matchesNode) {
+    const out = [], seen = new Set();
+    Object.values(matchesNode || {}).forEach((d) => { if (d && d.matchId && !seen.has(d.matchId)) { seen.add(d.matchId); out.push(d); } });
+    if (dataNode && dataNode.players && dataNode.matchId && !seen.has(dataNode.matchId)) { seen.add(dataNode.matchId); out.push(dataNode); }
+    out.sort((a, b) => String(a.matchId).localeCompare(String(b.matchId)));
+    return out;
+}
+
+// --- Auto-start live: czy sweep ma SAM utworzyć stream dla tego meczu? ---
+// out = wynik parseN01 (z data.players), matchId = klucz meczu w upcomingMatches,
+// match = wpis z upcomingMatches, activeIds = matchId streamów już aktywnych,
+// legData = surowe legData z n01 (opcjonalnie).
+// Startujemy TYLKO, gdy mecz faktycznie się rozpoczął (leg > 0 lub rzut
+// w rundach: last !== null, lub rundy w legData) i nie jest zakończony.
+// Pusta strona meczu w n01 (bez rzutów) NIE startuje transmisji.
+export function shouldAutoStartLive(out, matchId, match, users = {}, activeIds = [], legData = null) {
+    if (!out || out.ended) return false;
+    if (!isSweepableMatch(match, users)) return false; // reportData, testowy, brak kodów
+    if ((activeIds || []).includes(matchId)) return false;
+    const players = (out.data && out.data.players) || [];
+    const legs = players.reduce((s, p) => s + (Number(p.legs) || 0), 0);
+    const anyThrow = players.some((p) => p.last !== null && p.last !== undefined);
+    let rounds = 0;
+    if (Array.isArray(legData)) {
+        for (const leg of legData) {
+            const pd = (leg && leg.playerData) || [];
+            rounds += Math.max(0, (pd[0] || []).length - 1) + Math.max(0, (pd[1] || []).length - 1);
+        }
+    }
+    return legs > 0 || anyThrow || rounds > 0;
+}
+
 // --- Firebase przez REST (Identity Toolkit + RTDB) ---
 export class FirebaseClient {
     constructor({ apiKey, email, password, dbUrl }) {
@@ -205,9 +271,12 @@ async function notifyUser(fb, targetUid, type, title, body, matchId) {
 
 // Status pollera, który czyta panel admina (liveScore/poller).
 // PATCH z lastError: null kasuje błąd po udanym odczycie (tak działa RTDB).
-async function writePollerStatus(fb, { runId, matchId = null, lastError = null }) {
+// matchIds = aktywne transmisje (tablica), matchId = pierwszy/legacy (dla starego panelu).
+async function writePollerStatus(fb, { runId, matchId = null, matchIds = null, lastError = null }) {
     try {
-        await fb.patch('liveScore/poller', { updatedAt: Date.now(), source: POLLER_SOURCE, runId, matchId, lastError: lastError || null });
+        const patch = { updatedAt: Date.now(), source: POLLER_SOURCE, runId, matchId, lastError: lastError || null };
+        if (Array.isArray(matchIds)) patch.matchIds = matchIds;
+        await fb.patch('liveScore/poller', patch);
     } catch (e) { log(`[poller] ostrzeżenie: nie udało się zapisać liveScore/poller: ${e.message}`); }
 }
 
@@ -246,95 +315,154 @@ async function applySummary(fb, matchId, summary, opts = {}) {
     return { applied: true, reportData: rd };
 }
 
-// --- Tryb LIVE: jak livePoll() na stronie, ale bez przeglądarki ---
+// --- Tryb LIVE (multi-live): jak livePoll() na stronie, ale bez przeglądarki ---
+// Odpytuje KAŻDY aktywny stream po kolei w jednej iteracji; każdy mecz ma
+// własny stan (goodTmid, lastKey, prevLegs, prevEvent) i kończy się niezależnie.
+// Dane trafiają do liveScore/matches/{matchId}, a legacy liveScore/data
+// pokazuje najstarszy aktywny mecz. W każdej iteracji odświeża listę
+// streamów — admin może w międzyczasie wyłączyć lub (ręcznie/auto) dodać mecz.
 async function runLive(fb, users, prefix, opts) {
-    const current = await fb.get('liveScore/current');
-    if (!current || !current.active) return { ran: false, reason: 'not-active' };
-    const matchId = current.matchId;
-    const cur = { matchId, p1Uid: current.p1Uid, p2Uid: current.p2Uid, c1: current.c1, c2: current.c2 };
-    if (!cur.p1Uid || !cur.p2Uid || !cur.c1 || !cur.c2) {
-        log('[live] liveScore/current niepełny (brak graczy/kodów) — przerywam.');
-        return { ran: false, reason: 'bad-current' };
-    }
-    const tmids = Array.isArray(current.tmids) && current.tmids.length ? current.tmids : liveCandidates(prefix, cur.c1, cur.c2);
+    const liveNode = (await fb.get('liveScore')) || {};
+    let streams = activeStreamsFrom(liveNode).filter((s) => s.p1Uid && s.p2Uid && s.c1 && s.c2);
+    if (!streams.length) return { ran: false, reason: 'not-active' };
     const deadline = Date.now() + opts.maxMinutes * 60 * 1000;
-    let goodTmid = null, miss = 0, lastKey = '', prevLegs = null, prevEnded = false, prevEvent = null;
-    log(`[live] start: mecz ${matchId} (${cur.c1} vs ${cur.c2}), maks. ${opts.maxMinutes} min.`);
+    // Stan per-mecz: {cur, tmids, goodTmid, miss, lastKey, prevLegs, prevEnded, prevEvent, lastData}
+    const per = new Map();
+    const addStream = (s) => {
+        if (per.has(s.matchId)) return;
+        per.set(s.matchId, {
+            cur: { matchId: s.matchId, p1Uid: s.p1Uid, p2Uid: s.p2Uid, c1: s.c1, c2: s.c2 },
+            tmids: Array.isArray(s.tmids) && s.tmids.length ? s.tmids : liveCandidates(prefix, s.c1, s.c2),
+            goodTmid: null, miss: 0, lastKey: '', prevLegs: null, prevEnded: false, prevEvent: null,
+            lastData: (liveNode.matches && liveNode.matches[s.matchId]) || ((liveNode.data && liveNode.data.matchId === s.matchId) ? liveNode.data : null),
+        });
+    };
+    streams.forEach(addStream);
+    const activeIds = () => [...per.keys()];
+    // Lustro legacy: current + data = najstarszy aktywny mecz (po startedAt, jak w activeStreamsFrom).
+    const writeLegacyMirror = async () => {
+        if (opts.dryRun) return;
+        const ids = activeIds();
+        if (!ids.length) {
+            await fb.patch('liveScore/current', { active: false });
+            await fb.put('liveScore/data', { status: 'idle' });
+            return;
+        }
+        const oldest = streams.find((s) => s.matchId === ids[0]) || { matchId: ids[0] };
+        const st = per.get(ids[0]);
+        const stream = { active: true, matchId: oldest.matchId, p1Uid: st.cur.p1Uid, p2Uid: st.cur.p2Uid, c1: st.cur.c1, c2: st.cur.c2, tmids: st.tmids, startedAt: oldest.startedAt || Date.now() };
+        await fb.put('liveScore/current', stream);
+        const d = st.lastData;
+        await fb.put('liveScore/data', (d && d.players) ? d : { status: 'idle' });
+    };
+    log(`[live] start: ${activeIds().length} mecz(e), maks. ${opts.maxMinutes} min.`);
     while (Date.now() < deadline) {
-        // Admin mógł w międzyczasie kliknąć „Zakończ” na stronie.
-        const nowCur = await fb.get('liveScore/current');
-        if (!nowCur || !nowCur.active || nowCur.matchId !== matchId) {
-            log('[live] transmisja wyłączona (liveScore/current.active=false) — kończę pętlę.');
-            return { ran: true, reason: 'stopped' };
+        if (!per.size) { await writePollerStatus(fb, { runId: opts.runId, matchId: null, matchIds: [], lastError: null }); return { ran: true, reason: 'ended' }; }
+        // Admin mógł w międzyczasie wyłączyć/dodać transmisję (ręcznie lub auto-startem).
+        try {
+            const nowNode = (await fb.get('liveScore')) || {};
+            const nowStreams = activeStreamsFrom(nowNode).filter((s) => s.p1Uid && s.p2Uid && s.c1 && s.c2);
+            for (const id of [...per.keys()]) {
+                if (!nowStreams.some((s) => s.matchId === id)) { log(`[live] transmisja ${id} wyłączona — kończę ją.`); per.delete(id); }
+            }
+            for (const s of nowStreams) if (!per.has(s.matchId)) { addStream(s); log(`[live] nowa transmisja: ${s.matchId}.`); }
+            streams = nowStreams;
+        } catch (e) { log(`[live] ostrzeżenie: nie udało się odświeżyć listy streamów: ${e.message}`); }
+        if (!per.size) { await writeLegacyMirror(); await writePollerStatus(fb, { runId: opts.runId, matchId: null, matchIds: [], lastError: null }); return { ran: true, reason: 'stopped' }; }
+        for (const [matchId, st] of [...per.entries()]) {
+            // Jak w przeglądarce: gdy nie ma dobrego tmid, pełna próba tylko co 4. iterację.
+            if (!st.goodTmid && st.miss > 0 && st.miss % 4 !== 0) { st.miss++; continue; }
+            let found = null;
+            try { found = await probeTmids(st.tmids, st.goodTmid, (t) => fetchN01(t, opts)); }
+            catch (e) {
+                log(`[live] ${matchId}: błąd pobierania z n01: ${e.message}`);
+                await writePollerStatus(fb, { runId: opts.runId, matchId, matchIds: activeIds(), lastError: String(e.message).slice(0, 200) });
+                continue;
+            }
+            if (!found) {
+                st.goodTmid = null; st.miss++;
+                log(`[live] ${matchId}: brak danych z n01 — sprawdź identyfikator turnieju i kody graczy.`);
+                await writePollerStatus(fb, { runId: opts.runId, matchId, matchIds: activeIds(), lastError: 'Brak danych z n01' });
+                continue;
+            }
+            st.miss = 0; st.goodTmid = found.tmid;
+            const j = found.j;
+            const key = `${j.updateTime}_${j.rev_p}_${j.endMatch}`;
+            if (key === st.lastKey) continue;
+            st.lastKey = key;
+            const out = parseN01(j, st.cur, users);
+            // Event dla overlayu — ta sama logika co na stronie (finish / wygrana meczu).
+            const legsNow = out.data.players.map((p) => p.legs);
+            let ev = null;
+            if (st.prevLegs) {
+                const i = [0, 1].find((x) => legsNow[x] > st.prevLegs[x]);
+                const fin = i !== undefined ? { uid: out.data.players[i].uid, value: out.data.players[i].lastFin } : null;
+                const winNow = out.ended && !st.prevEnded;
+                if (fin || winNow) ev = { id: String(Date.now()), at: Date.now(), fin, win: winNow ? (legsNow[0] === legsNow[1] ? 'draw' : { uid: out.data.players[legsNow[0] > legsNow[1] ? 0 : 1].uid }) : null };
+            }
+            st.prevLegs = legsNow; st.prevEnded = out.ended;
+            out.data.event = ev || st.prevEvent || null;
+            if (ev) st.prevEvent = ev;
+            st.lastData = out.data;
+            if (!opts.dryRun) await fb.put(`liveScore/matches/${matchId}`, out.data);
+            if (activeIds()[0] === matchId && !opts.dryRun) await fb.put('liveScore/data', out.data);
+            log(`[live] ${matchId}: ${out.data.players.map((p) => `${p.name || p.uid}: ${p.legs}`).join(' — ')} (${out.ended ? 'KONIEC' : 'na żywo'}, tmid ${st.goodTmid}).`);
+            if (out.ended) {
+                // n01 aktualizuje liczniki lotek chwilę po ostatnim legu — pobieramy jeszcze raz (jak na stronie).
+                await sleep(3000);
+                try {
+                    const j2 = await fetchN01(st.goodTmid, opts);
+                    if (j2 && j2.legData) {
+                        const o2 = parseN01(j2, st.cur, users);
+                        if (o2.ended) {
+                            out.summary = o2.summary;
+                            if (!opts.dryRun) {
+                                await fb.patch(`liveScore/matches/${matchId}`, { players: o2.data.players });
+                                if (activeIds()[0] === matchId) await fb.patch('liveScore/data', { players: o2.data.players });
+                            }
+                        }
+                    }
+                } catch (e) { log(`[live] ${matchId}: ostrzeżenie: ponowne pobranie po końcu meczu nie udało się: ${e.message}`); }
+                const res = await applySummary(fb, matchId, out.summary, opts);
+                if (!opts.dryRun) await fb.patch(`liveScore/streams/${matchId}`, { active: false });
+                per.delete(matchId);
+                await writeLegacyMirror();
+                log(`[live] mecz ${matchId} zakończony, transmisja wyłączona (pozostało aktywnych: ${per.size}).`);
+                if (!res.applied) log(`[live] ${matchId}: protokół nie został dopisany (powód w logu apply).`);
+            }
         }
-        // Jak w przeglądarce: gdy nie ma dobrego tmid, pełna próba tylko co 4. iterację.
-        if (!goodTmid && miss > 0 && miss % 4 !== 0) { miss++; await sleep(opts.pollMs); continue; }
-        let found = null;
-        try { found = await probeTmids(tmids, goodTmid, (t) => fetchN01(t, opts)); }
-        catch (e) {
-            log(`[live] błąd pobierania z n01: ${e.message}`);
-            await writePollerStatus(fb, { runId: opts.runId, matchId, lastError: String(e.message).slice(0, 200) });
-            await sleep(opts.pollMs); continue;
-        }
-        if (!found) {
-            goodTmid = null; miss++;
-            log('[live] brak danych z n01 — sprawdź identyfikator turnieju i kody graczy.');
-            await writePollerStatus(fb, { runId: opts.runId, matchId, lastError: 'Brak danych z n01' });
-            await sleep(opts.pollMs); continue;
-        }
-        miss = 0; goodTmid = found.tmid;
-        const j = found.j;
-        const key = `${j.updateTime}_${j.rev_p}_${j.endMatch}`;
-        if (key === lastKey) { await writePollerStatus(fb, { runId: opts.runId, matchId, lastError: null }); await sleep(opts.pollMs); continue; }
-        lastKey = key;
-        const out = parseN01(j, cur, users);
-        // Event dla overlayu — ta sama logika co na stronie (finish / wygrana meczu).
-        const legsNow = out.data.players.map((p) => p.legs);
-        let ev = null;
-        if (prevLegs) {
-            const i = [0, 1].find((x) => legsNow[x] > prevLegs[x]);
-            const fin = i !== undefined ? { uid: out.data.players[i].uid, value: out.data.players[i].lastFin } : null;
-            const winNow = out.ended && !prevEnded;
-            if (fin || winNow) ev = { id: String(Date.now()), at: Date.now(), fin, win: winNow ? (legsNow[0] === legsNow[1] ? 'draw' : { uid: out.data.players[legsNow[0] > legsNow[1] ? 0 : 1].uid }) : null };
-        }
-        prevLegs = legsNow; prevEnded = out.ended;
-        out.data.event = ev || prevEvent || null;
-        if (ev) prevEvent = ev;
-        if (!opts.dryRun) await fb.put('liveScore/data', out.data);
-        await writePollerStatus(fb, { runId: opts.runId, matchId, lastError: null });
-        log(`[live] ${out.data.players.map((p) => `${p.name || p.uid}: ${p.legs}`).join(' — ')} (${out.ended ? 'KONIEC' : 'na żywo'}, tmid ${goodTmid}).`);
-        if (out.ended) {
-            // n01 aktualizuje liczniki lotek chwilę po ostatnim legu — pobieramy jeszcze raz (jak na stronie).
-            await sleep(3000);
-            try {
-                const j2 = await fetchN01(goodTmid, opts);
-                if (j2 && j2.legData) {
-                    const o2 = parseN01(j2, cur, users);
-                    if (o2.ended) { out.summary = o2.summary; if (!opts.dryRun) await fb.patch('liveScore/data', { players: o2.data.players }); }
-                }
-            } catch (e) { log(`[live] ostrzeżenie: ponowne pobranie po końcu meczu nie udało się: ${e.message}`); }
-            const res = await applySummary(fb, matchId, out.summary, opts);
-            if (!opts.dryRun) await fb.patch('liveScore/current', { active: false });
-            await writePollerStatus(fb, { runId: opts.runId, matchId: null, lastError: null });
-            log('[live] mecz zakończony, transmisja wyłączona.');
-            return { ran: true, reason: 'ended', applied: res.applied };
-        }
+        await writePollerStatus(fb, { runId: opts.runId, matchId: activeIds()[0] || null, matchIds: activeIds(), lastError: null });
+        if (!per.size) return { ran: true, reason: 'ended' };
         await sleep(opts.pollMs);
     }
     log('[live] upłynął limit czasu pętli — kończę (następny bieg cron przejmie transmisję).');
     return { ran: true, reason: 'timeout' };
 }
 
-// --- Tryb SWEEP: mecze rozegrane bez włączonego live ---
+// --- Tryb SWEEP: mecze rozegrane bez włączonego live (+ AUTO-START live) ---
 // Dla każdego meczu bez reportData, którego obaj gracze mają kody n01,
 // próbuje kandydatury tmid i weryfikuje mecz TYLKO przez lbc match_view.
-// Mecz nieukończony w n01 = pomijany (nie zapisujemy nic).
+// Mecz nieukończony w n01 = pomijany (nie zapisujemy nic) — CHYBA ŻE
+// faktycznie się rozpoczął: wtedy sweep SAM tworzy stream
+// liveScore/streams/{matchId} (auto:true), a runLive w tym samym biegu
+// przejmuje transmisję. Limit: maks. MAX_AUTO_STREAMS auto-transmisji naraz.
+// Mecz zakończony w n01 = protokół jak dotąd (bez tworzenia streamu).
 async function runSweep(fb, users, prefix, opts) {
     const matches = (await fb.get('upcomingMatches')) || {};
     let ids = Object.keys(matches);
     if (opts.matchId) ids = ids.filter((id) => id === opts.matchId);
-    if (opts.matchId && ids.length === 0) { log(`[sweep] mecz ${opts.matchId} nie istnieje w upcomingMatches.`); return { checked: 0, applied: 0, inProgress: 0, skipped: 0, missing: true }; }
-    let checked = 0, applied = 0, inProgress = 0, skipped = 0;
+    if (opts.matchId && ids.length === 0) { log(`[sweep] mecz ${opts.matchId} nie istnieje w upcomingMatches.`); return { checked: 0, applied: 0, inProgress: 0, skipped: 0, autoStarted: 0, missing: true }; }
+    // Aktywne streamy na wejściu (żeby nie startować drugi raz tego samego meczu
+    // i żeby policzyć limit auto-transmisji). Odczyt raz — nowe starty dopisujemy lokalnie.
+    let activeIds = new Set(), autoActive = 0;
+    try {
+        const liveNode = (await fb.get('liveScore')) || {};
+        const streams = activeStreamsFrom(liveNode);
+        activeIds = new Set(streams.map((s) => s.matchId));
+        autoActive = streams.filter((s) => s.auto).length;
+    } catch (e) { log(`[sweep] ostrzeżenie: nie udało się odczytać liveScore/streams: ${e.message}`); }
+    const hadActiveBefore = activeIds.size > 0;
+    let checked = 0, applied = 0, inProgress = 0, skipped = 0, autoStarted = 0;
     for (const id of ids.slice(0, SWEEP_MAX_MATCHES)) {
         const m = matches[id];
         if (!isSweepableMatch(m, users)) { skipped++; continue; }
@@ -348,6 +476,23 @@ async function runSweep(fb, users, prefix, opts) {
         if (!out.ended) {
             inProgress++;
             log(`[sweep] ${id} (${m.p1Name} vs ${m.p2Name}): mecz w n01 nieukończony (${out.data.players.map((p) => p.legs).join('-')}) — pomijam, protokół dopiero po końcu.`);
+            // AUTO-START: mecz rozpoczęty w n01 (rzuty już lecą) -> transmisja sama się włącza.
+            if (opts.autoStart !== false && shouldAutoStartLive(out, id, m, users, [...activeIds], found.j.legData)) {
+                if (autoActive + autoStarted >= MAX_AUTO_STREAMS) {
+                    log(`[sweep] auto-start live: ${id} pominięty — limit ${MAX_AUTO_STREAMS} auto-transmisji naraz.`);
+                } else {
+                    const stream = { active: true, matchId: id, p1Uid: m.p1Uid, p2Uid: m.p2Uid, c1: cur.c1, c2: cur.c2, tmids: liveCandidates(prefix, cur.c1, cur.c2), startedAt: Date.now(), auto: true };
+                    if (!opts.dryRun) {
+                        await fb.put(`liveScore/streams/${id}`, stream);
+                        if (!hadActiveBefore && autoStarted === 0) { // pierwszy stream w ogóle: lustro legacy
+                            await fb.put('liveScore/current', stream);
+                            await fb.put('liveScore/data', { status: 'idle' });
+                        }
+                    }
+                    activeIds.add(id); autoStarted++;
+                    log(`[sweep] auto-start live: ${id} (${m.p1Name} vs ${m.p2Name}) — transmisja włączona automatycznie.`);
+                }
+            }
             continue;
         }
         const res = await applySummary(fb, id, out.summary, opts);
@@ -356,9 +501,9 @@ async function runSweep(fb, users, prefix, opts) {
     }
     // Heartbeat na koniec sweepa — panel admina widzi, że poller żyje,
     // nawet gdy żaden protokół nie został dopisany.
-    await writePollerStatus(fb, { runId: opts.runId, matchId: null, lastError: null });
-    log(`[sweep] gotowe: sprawdzono ${checked}, dopisano protokołów ${applied}, w trakcie ${inProgress}, pominięto ${skipped}.`);
-    return { checked, applied, inProgress, skipped };
+    await writePollerStatus(fb, { runId: opts.runId, matchId: null, matchIds: [], lastError: null });
+    log(`[sweep] gotowe: sprawdzono ${checked}, dopisano protokołów ${applied}, w trakcie ${inProgress}, pominięto ${skipped}, auto-start live ${autoStarted}.`);
+    return { checked, applied, inProgress, skipped, autoStarted };
 }
 
 function parseArgs(argv) {
@@ -404,14 +549,22 @@ export async function main(argv) {
     }
     if (opts.mode === 'live') return runLive(fb, users, prefix, opts);
     if (opts.mode === 'sweep') return runSweep(fb, users, prefix, opts);
-    // auto: live, jeśli aktywny — a po nim sweep (łapie też mecze bez live).
-    const current = await fb.get('liveScore/current');
-    if (current && current.active) {
+    // auto: najpierw DISCOVER (sweep z auto-startem — sam wykrywa mecze
+    // rozpoczęte w n01 i tworzy dla nich streamy), potem live dla wszystkich
+    // aktywnych streamów, na końcu sweep (łapie mecze, które skończyły się
+    // w trakcie live). Stare „live -> sweep” nie wystarczy: live skończyłby
+    // się, zanim sweep odkryje rozpoczęty mecz.
+    log('[poller] discover: sprawdzam mecze rozpoczęte w n01 (auto-start live).');
+    const discover = await runSweep(fb, users, prefix, opts);
+    log(`[poller] discover: auto-start live ${discover.autoStarted || 0}.`);
+    const liveNode = await fb.get('liveScore');
+    if (liveNode && activeStreamsFrom(liveNode).length) {
         const liveRes = await runLive(fb, users, prefix, opts);
         log(`[poller] live zakończony (${liveRes.reason}).`);
     } else {
-        log('[poller] brak aktywnej transmisji — robię sweep.');
+        log('[poller] brak aktywnej transmisji — pomijam live.');
     }
+    log('[poller] końcowy sweep: sprawdzam mecze zakończone w trakcie live.');
     return runSweep(fb, users, prefix, opts);
 }
 
